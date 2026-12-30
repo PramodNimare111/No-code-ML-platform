@@ -1,10 +1,10 @@
 """
-ML Platform — Streamlit Edition
-================================
-A single-process rewrite of the original MERN + Python-bridge project.
-Everything that used to require Node.js, Express, React, and a subprocess
-IPC bridge now happens directly in one Python process, with Streamlit
-handling both the UI and the "web server" part.
+ML Platform - Streamlit Edition
+===============================
+A single-process version of the original MERN + Python bridge project.
+Everything runs in one Python process with Streamlit handling the UI and
+server. Session state keeps the current dataset and trained model between
+interactions.
 
 Run with:  streamlit run app.py
 """
@@ -14,8 +14,7 @@ from utils.state import init_state, has_dataset, has_model
 from utils.ui import inject_css, sidebar_status
 
 st.set_page_config(
-    page_title="ML Platform — Streamlit",
-    page_icon="🤖",
+    page_title="ML Platform",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -24,53 +23,68 @@ init_state()
 inject_css()
 sidebar_status()
 
-st.title("🤖 ML Platform")
-st.caption("A no-code, end-to-end machine learning workflow — upload, clean, train, predict, visualise.")
+st.title("ML Platform")
+st.write(
+    "Upload a CSV or Excel file, clean it up, train a model, and make predictions. "
+    "Use the pages in the sidebar in order."
+)
 
-st.markdown("""
-Welcome! This app walks you through a complete classical machine-learning
-pipeline without writing a single line of Python yourself. Use the pages in
-the sidebar to move through each step:
-""")
+st.subheader("Pages")
 
-col1, col2, col3, col4, col5 = st.columns(5)
 steps = [
-    ("📁", "1. Upload", "Upload a CSV/Excel file and get an instant EDA report."),
-    ("🧹", "2. Clean", "Fix missing values, outliers, encoding, and scaling."),
-    ("🤖", "3. Train", "Train one of 13 models, tune hyper-parameters, cross-validate, or compare."),
-    ("🔮", "4. Predict", "Predict a single row or a whole batch CSV with your trained model."),
-    ("📊", "5. Plots", "Visualise your data and your model's performance."),
+    ("1", "Upload", "Load a CSV or Excel file and check its contents and summary stats."),
+    ("2", "Clean", "Fix missing values, duplicates, data types, and scale."),
+    ("3", "Train", "Choose a target and features, then train or compare models."),
+    ("4", "Predict", "Predict one row or run predictions on a whole file."),
+    ("5", "Plots", "Look at data distributions and model results."),
 ]
-for col, (icon, title, desc) in zip([col1, col2, col3, col4, col5], steps):
+cols = st.columns(5, gap="small")
+for col, (number, title, desc) in zip(cols, steps):
     with col:
-        st.markdown(f"### {icon} {title}")
-        st.caption(desc)
+        st.markdown(
+            f'<div class="step-card">'
+            f'<div class="step-label">Step {number}</div>'
+            f'<div class="step-title">{title}</div>'
+            f'<div class="step-desc">{desc}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
 
-st.divider()
+if has_dataset() or has_model():
+    st.divider()
+    status_col1, status_col2 = st.columns(2)
+    with status_col1:
+        if has_dataset():
+            df = st.session_state.df
+            st.write(
+                f"**Dataset:** {st.session_state.filename} "
+                f"({df.shape[0]} rows, {df.shape[1]} columns)"
+            )
+    with status_col2:
+        if has_model():
+            st.write(
+                f"**Model:** {st.session_state.model_name} "
+                f"({st.session_state.task})"
+            )
+    st.divider()
+else:
+    st.divider()
 
-status_col1, status_col2 = st.columns(2)
-with status_col1:
-    if has_dataset():
-        df = st.session_state.df
-        st.success(f"Dataset loaded: **{st.session_state.filename}** ({df.shape[0]} rows × {df.shape[1]} cols)")
-    else:
-        st.info("!!! No dataset loaded yet — start with the **Upload** page in the sidebar.")
-with status_col2:
-    if has_model():
-        st.success(f"Model trained: **{st.session_state.model_name}** ({st.session_state.task})")
-    else:
-        st.info("!!! No model trained yet — visit **Train** once your data is cleaned.")
-
-with st.expander("!!! About this rewrite"):
-    st.markdown("""
-This is a Streamlit port of a project originally built with **MongoDB, Express,
-React, and Node.js**, which called out to a separate Python subprocess for every
-ML operation via a custom JSON-over-stdio bridge.
-
-Because Streamlit apps are plain Python, that entire bridge — and the Node/React
-layer around it — is no longer needed. `st.session_state` now plays the role the
-Express session used to play (remembering the current dataset and trained model
-between interactions), except it holds **real Python objects** (an actual
-DataFrame, an actual fitted scikit-learn model) instead of CSV strings and
-base64-encoded pickles.
-""")
+with st.container(border=True):
+    st.subheader("What you can do here")
+    st.write(
+        "This app is a small workspace for working with tabular data. "
+        "Upload a CSV or Excel file and take it through a full machine learning workflow "
+        "without leaving the browser:"
+    )
+    st.markdown(
+        "- **Inspect** columns, summary stats, missing values, correlations, and basic charts.\n"
+        "- **Clean** missing values, duplicates, outliers, data types, encodings, and scales.\n"
+        "- **Train** classification or regression models, run cross-validation, and compare models.\n"
+        "- **Predict** for a single row or an uploaded batch file, then download the results.\n"
+        "- **Plot** data distributions, confusion matrices, ROC curves, residuals, and feature importance."
+    )
+    st.caption(
+        "The current dataset and trained model stay in this browser session. "
+        "Uploading a new file or changing the data clears any trained model."
+    )
