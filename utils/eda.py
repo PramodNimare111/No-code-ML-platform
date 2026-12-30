@@ -17,9 +17,9 @@ def get_basic_overview(df: pd.DataFrame) -> dict:
     missing_pct = round(100 * missing_total / (rows * cols), 2) if rows * cols else 0.0
     duplicates = int(df.duplicated().sum())
     numeric_cols = df.select_dtypes(include=[np.number]).shape[1]
-    datetime_cols = df.select_dtypes(include=["datetime64"]).shape[1]
+    datetime_cols = sum(1 for dt in df.dtypes if pd.api.types.is_datetime64_any_dtype(dt))
     categorical_cols = cols - numeric_cols - datetime_cols
-    memory_kb = round(df.memory_usage(deep=True).sum() / 1024, 2)
+    memory_kb = round(float(df.memory_usage(deep=True).sum()) / 1024, 2)
     return {
         "rows": rows, "cols": cols,
         "missing_total": missing_total, "missing_pct": missing_pct,
@@ -78,9 +78,11 @@ def get_numeric_stats(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def get_categorical_stats(df: pd.DataFrame) -> pd.DataFrame:
-    cat_df = df.select_dtypes(exclude=[np.number, "datetime64"])
+    numeric_cols = set(df.select_dtypes(include=[np.number]).columns)
+    datetime_cols = {c for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])}
+    cat_cols = [c for c in df.columns if c not in numeric_cols and c not in datetime_cols]
     rows = []
-    for col in cat_df.columns:
+    for col in cat_cols:
         s = cat_df[col].dropna()
         if len(s) == 0:
             rows.append({"Column": col, "Unique": 0, "Top Value": "", "Top Count": 0, "Top %": 0.0})
@@ -134,7 +136,7 @@ def get_correlation_matrix(df: pd.DataFrame, max_cols: int = 20):
 
 
 def compute_full_eda(df: pd.DataFrame) -> dict:
-    """Bundles everything the Upload page needs in one call — mirrors what
+    """Bundles everything the Upload page needs in one call. Mirrors what
     the original `handle_load` returned in a single JSON payload."""
     return {
         "overview": get_basic_overview(df),

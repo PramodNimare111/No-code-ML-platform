@@ -1,10 +1,8 @@
 """
-Data-cleaning operations — a direct port of the big if/elif dispatch that
-used to live in `handle_clean()` inside the Node project's ml_engine.py.
+Data-cleaning operations.
 
 Every function takes the current DataFrame plus an `opts` dict and returns
-(new_df, message) — `message` is exactly what gets appended to the
-Operations Log in the UI.
+(new_df, message). The message is appended to the cleaning log in the UI.
 """
 
 import numpy as np
@@ -16,6 +14,27 @@ def iqr_bounds(series: pd.Series, mult: float = 1.5):
     q1, q3 = series.quantile(0.25), series.quantile(0.75)
     iqr = q3 - q1
     return q1 - mult * iqr, q3 + mult * iqr
+
+
+def _select_columns(d: pd.DataFrame, opts: dict, default_columns=None):
+    """Resolve the columns for an operation.
+
+    Omitted/None ``columns`` falls back to ``default_columns`` (for backwards
+    compatibility), but an explicit empty selection raises instead of silently
+    applying the operation to every column.
+    """
+    if "columns" in opts and opts["columns"] is not None:
+        cols = list(opts["columns"])
+    elif default_columns is not None:
+        cols = list(default_columns)
+    else:
+        cols = []
+    if not cols:
+        raise ValueError("No columns selected. Choose at least one column.")
+    missing = [c for c in cols if c not in d.columns]
+    if missing:
+        raise ValueError(f"Column(s) not found in dataset: {', '.join(map(str, missing))}")
+    return cols
 
 
 def apply_operation(df: pd.DataFrame, op: str, opts: dict):
@@ -37,42 +56,68 @@ def apply_operation(df: pd.DataFrame, op: str, opts: dict):
         d = d.drop(columns=drop_cols)
         return d, f"Dropped {len(drop_cols)} columns with >{threshold}% missing: {', '.join(drop_cols) or 'none'}"
 
+    numeric_cols = d.select_dtypes(include=[np.number]).columns.tolist()
+
     if op == "fill_mean":
-        cols = opts.get("columns") or d.select_dtypes(include=[np.number]).columns.tolist()
+        cols = _select_columns(d, opts, numeric_cols)
         for c in cols:
-            if c in d.columns and pd.api.types.is_numeric_dtype(d[c]):
+            if pd.api.types.is_numeric_dtype(d[c]):
                 d[c] = d[c].fillna(d[c].mean())
         return d, f"Filled missing values with mean in: {', '.join(cols)}"
 
     if op == "fill_median":
-        cols = opts.get("columns") or d.select_dtypes(include=[np.number]).columns.tolist()
+        cols = _select_columns(d, opts, numeric_cols)
         for c in cols:
-            if c in d.columns and pd.api.types.is_numeric_dtype(d[c]):
+            if pd.api.types.is_numeric_dtype(d[c]):
                 d[c] = d[c].fillna(d[c].median())
         return d, f"Filled missing values with median in: {', '.join(cols)}"
 
     if op == "fill_mode":
-        cols = opts.get("columns") or d.columns.tolist()
+        cols = _select_columns(d, opts, d.columns.tolist())
         for c in cols:
-            if c in d.columns and not d[c].mode().empty:
+            if not d[c].mode().empty:
                 d[c] = d[c].fillna(d[c].mode().iloc[0])
         return d, f"Filled missing values with mode in: {', '.join(cols)}"
 
     if op == "fill_constant":
-        cols = opts.get("columns") or d.columns.tolist()
+        cols = _select_columns(d, opts, d.columns.tolist())
         value = opts.get("value", 0)
         for c in cols:
-            if c in d.columns:
-                d[c] = d[c].fillna(value)
+            fill_val = value
+            if pd.api.types.is_bool_dtype(d[c]):
+                if isinstance(value, str):
+                    low = value.strip().lower()
+                    if low in ("true", "1", "yes"):
+                        fill_val = True
+                    elif low in ("false", "0", "no"):
+                        fill_val = False
+                    else:
+                        raise ValueError(f"Fill value '{value}' is not valid for boolean column '{c}'.")
+            elif pd.api.types.is_numeric_dtype(d[c]):
+                try:
+                    num = float(str(value).strip())
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Fill value '{value}' is not numeric for numeric column '{c}'."
+                    ) from exc
+                if pd.api.types.is_integer_dtype(d[c]) and num.is_integer():
+                    fill_val = int(num)
+                else:
+                    fill_val = num
+            elif pd.api.types.is_datetime64_any_dtype(d[c]):
+                fill_val = pd.to_datetime(value)
+            elif not isinstance(value, str):
+                fill_val = str(value)
+            d[c] = d[c].fillna(fill_val)
         return d, f"Filled missing values with '{value}' in: {', '.join(cols)}"
 
     if op == "fill_ffill":
-        cols = opts.get("columns") or d.columns.tolist()
+        cols = _select_columns(d, opts, d.columns.tolist())
         d[cols] = d[cols].ffill()
         return d, f"Forward-filled missing values in: {', '.join(cols)}"
 
     if op == "fill_bfill":
-        cols = opts.get("columns") or d.columns.tolist()
+        cols = _select_columns(d, opts, d.columns.tolist())
         d[cols] = d[cols].bfill()
         return d, f"Backward-filled missing values in: {', '.join(cols)}"
 
@@ -83,93 +128,122 @@ def apply_operation(df: pd.DataFrame, op: str, opts: dict):
         return d, f"Removed {before - len(d)} duplicate rows"
 
     if op == "remove_outliers":
-        cols = opts.get("columns") or d.select_dtypes(include=[np.number]).columns.tolist()
+        cols = _select_columns(d, opts, numeric_cols)
         mult = float(opts.get("mult", 1.5))
         before = len(d)
         for c in cols:
-            if c in d.columns and pd.api.types.is_numeric_dtype(d[c]):
-                lo, hi = iqr_bounds(d[c].dropna(), mult)
-                d = d[(d[c] >= lo) & (d[c] <= hi) | d[c].isna()]
+            if pd.api.types.is_numeric_dtype(d[c]):
+                valid = d[c].dropna()
+                if valid.empty:
+                    continue
+                lo, hi = iqr_bounds(valid, mult)
+                d = d[((d[c] >= lo) & (d[c] <= hi)) | d[c].isna()]
         return d, f"Removed {before - len(d)} outlier rows (IQR x{mult}) from: {', '.join(cols)}"
 
     if op == "cap_outliers":
-        cols = opts.get("columns") or d.select_dtypes(include=[np.number]).columns.tolist()
+        cols = _select_columns(d, opts, numeric_cols)
         mult = float(opts.get("mult", 1.5))
         for c in cols:
-            if c in d.columns and pd.api.types.is_numeric_dtype(d[c]):
-                lo, hi = iqr_bounds(d[c].dropna(), mult)
+            if pd.api.types.is_numeric_dtype(d[c]):
+                valid = d[c].dropna()
+                if valid.empty:
+                    continue
+                lo, hi = iqr_bounds(valid, mult)
                 d[c] = d[c].clip(lower=lo, upper=hi)
         return d, f"Capped outliers (IQR x{mult}) in: {', '.join(cols)}"
 
     # ---------- Column ops ----------
     if op == "drop_columns":
-        cols = opts.get("columns", [])
-        d = d.drop(columns=[c for c in cols if c in d.columns])
+        cols = _select_columns(d, opts)
+        if len(set(cols)) == len(d.columns) and len(d.columns) > 0:
+            raise ValueError("Cannot drop every column. Keep at least one column.")
+        d = d.drop(columns=cols)
         return d, f"Dropped columns: {', '.join(cols)}"
 
     if op == "rename_columns":
         mapping = opts.get("mapping", {})
-        d = d.rename(columns=mapping)
-        pairs = ", ".join(f"{k}→{v}" for k, v in mapping.items())
-        return d, f"Renamed columns: {pairs}"
+        if not mapping:
+            raise ValueError("No column renames specified. Use lines like 'old_name -> new_name'.")
+        missing = [k for k in mapping if k not in d.columns]
+        if missing:
+            raise ValueError(f"Column(s) not found in dataset: {', '.join(map(str, missing))}")
+        renamed = d.rename(columns=mapping)
+        if renamed.columns.duplicated().any():
+            dupes = renamed.columns[renamed.columns.duplicated()].tolist()
+            raise ValueError(f"Renaming would create duplicate column names: {', '.join(dupes)}")
+        pairs = ", ".join(f"{k} -> {v}" for k, v in mapping.items())
+        return renamed, f"Renamed columns: {pairs}"
 
     # ---------- Type casting ----------
     if op == "to_numeric":
-        cols = opts.get("columns", [])
+        cols = _select_columns(d, opts)
+        notes = []
         for c in cols:
-            if c in d.columns:
-                d[c] = pd.to_numeric(d[c], errors="coerce")
-        return d, f"Cast to numeric: {', '.join(cols)}"
+            before_na = int(d[c].isna().sum())
+            converted = pd.to_numeric(d[c], errors="coerce")
+            new_na = int(converted.isna().sum()) - before_na
+            d[c] = converted
+            if new_na > 0:
+                notes.append(f"{c}: {new_na} coerced to NaN")
+        extra = f" ({'; '.join(notes)})" if notes else ""
+        return d, f"Cast to numeric: {', '.join(cols)}{extra}"
 
     if op == "to_datetime":
-        cols = opts.get("columns", [])
+        cols = _select_columns(d, opts)
+        notes = []
         for c in cols:
-            if c in d.columns:
-                d[c] = pd.to_datetime(d[c], errors="coerce")
-        return d, f"Cast to datetime: {', '.join(cols)}"
+            before_na = int(d[c].isna().sum())
+            converted = pd.to_datetime(d[c], errors="coerce")
+            new_na = int(converted.isna().sum()) - before_na
+            d[c] = converted
+            if new_na > 0:
+                notes.append(f"{c}: {new_na} coerced to NaT")
+        extra = f" ({'; '.join(notes)})" if notes else ""
+        return d, f"Cast to datetime: {', '.join(cols)}{extra}"
 
     if op == "to_category":
-        cols = opts.get("columns", [])
+        cols = _select_columns(d, opts)
         for c in cols:
-            if c in d.columns:
-                d[c] = d[c].astype("category")
+            d[c] = d[c].astype("category")
         return d, f"Cast to category: {', '.join(cols)}"
 
     if op == "to_string":
-        cols = opts.get("columns", [])
+        cols = _select_columns(d, opts)
         for c in cols:
-            if c in d.columns:
-                d[c] = d[c].astype(str)
+            d[c] = d[c].astype(str)
         return d, f"Cast to string: {', '.join(cols)}"
 
     # ---------- Encoding ----------
     if op == "label_encode":
-        cols = opts.get("columns", [])
+        cols = _select_columns(d, opts)
         for c in cols:
-            if c in d.columns:
-                le = LabelEncoder()
-                mask = d[c].notnull()
-                encoded = pd.Series(np.nan, index=d.index, dtype="float64")
-                encoded.loc[mask] = le.fit_transform(d.loc[mask, c].astype(str)).astype(float)
-                d[c] = encoded  # assign as a fresh numeric Series rather than mutating in place
+            le = LabelEncoder()
+            mask = d[c].notnull()
+            encoded = pd.Series(np.nan, index=d.index, dtype="float64")
+            encoded.loc[mask] = le.fit_transform(d.loc[mask, c].astype(str)).astype(float)
+            d[c] = encoded
         return d, f"Label-encoded: {', '.join(cols)}"
 
     if op == "onehot_encode":
-        cols = opts.get("columns", [])
+        cols = _select_columns(d, opts)
         drop_first = bool(opts.get("drop_first", False))
-        d = pd.get_dummies(d, columns=cols, drop_first=drop_first)
+        # dtype=int keeps one-hot columns numeric; pandas 3 defaults to bool,
+        # which select_dtypes(include=[np.number]) ignores.
+        d = pd.get_dummies(d, columns=cols, drop_first=drop_first, dtype=int)
         return d, f"One-hot encoded: {', '.join(cols)} (drop_first={drop_first})"
 
     # ---------- Scaling ----------
     if op == "standard_scale":
-        cols = opts.get("columns") or d.select_dtypes(include=[np.number]).columns.tolist()
+        cols = _select_columns(d, opts, numeric_cols)
         scaler = StandardScaler()
         d[cols] = scaler.fit_transform(d[cols])
         return d, f"Standard-scaled (z-score): {', '.join(cols)}"
 
     if op == "minmax_scale":
-        cols = opts.get("columns") or d.select_dtypes(include=[np.number]).columns.tolist()
+        cols = _select_columns(d, opts, numeric_cols)
         feature_range = (float(opts.get("min", 0)), float(opts.get("max", 1)))
+        if feature_range[0] >= feature_range[1]:
+            raise ValueError("Minimum must be less than maximum.")
         scaler = MinMaxScaler(feature_range=feature_range)
         d[cols] = scaler.fit_transform(d[cols])
         return d, f"Min-max scaled to {feature_range}: {', '.join(cols)}"
@@ -189,10 +263,10 @@ OPERATION_GROUPS = {
         ("fill_ffill", "Forward fill"),
         ("fill_bfill", "Backward fill"),
     ],
-    "Duplicates & Outliers": [
+    "Duplicates and Outliers": [
         ("remove_duplicates", "Remove duplicate rows"),
         ("remove_outliers", "Remove outliers (IQR rule)"),
-        ("cap_outliers", "Cap outliers (winsorize, IQR rule)"),
+        ("cap_outliers", "Cap outliers (IQR rule)"),
     ],
     "Column Operations": [
         ("drop_columns", "Drop columns"),

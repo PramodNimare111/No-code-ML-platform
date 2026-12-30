@@ -12,6 +12,7 @@ import pandas as pd
 def load_dataframe(uploaded_file) -> pd.DataFrame:
     """uploaded_file is a Streamlit UploadedFile (file-like + .name)."""
     name = uploaded_file.name.lower()
+    uploaded_file.seek(0)
 
     if name.endswith(".csv"):
         try:
@@ -22,4 +23,4 @@ def load_dataframe(uploaded_file) -> pd.DataFrame:
     elif name.endswith((".xlsx", ".xls")):
         return pd.read_excel(uploaded_file)
     else:
-        raise ValueError("Unsupported file type — please upload a .csv, .xlsx, or .xls file")
+        raise ValueError("Unsupported file type. Upload a .csv, .xlsx, or .xls file.")
