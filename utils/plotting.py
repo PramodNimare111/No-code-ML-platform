@@ -43,6 +43,10 @@ def dark_fig(figsize=(6, 4)):
 def plot_distribution(df, col):
     fig, ax = dark_fig()
     s = df[col].dropna()
+    if s.empty:
+        ax.text(0.5, 0.5, "No data to plot", ha="center", va="center", color=FG, transform=ax.transAxes)
+        ax.set_title(f"Distribution of {col}")
+        return fig
     ax.hist(s, bins=30, color=ACCENT, alpha=0.75, edgecolor=BG)
     if len(s) > 1 and s.std() > 0:
         try:
@@ -69,12 +73,27 @@ def plot_box(df, col, group_col=None):
     fig, ax = dark_fig()
     if group_col and group_col in df.columns:
         groups = df[[group_col, col]].dropna()
-        cats = groups[group_col].unique()[:15]
-        data = [groups[groups[group_col] == c][col].values for c in cats]
-        bp = ax.boxplot(data, patch_artist=True, labels=[str(c)[:10] for c in cats])
+        cats = list(groups[group_col].unique()[:15])
+        data = [groups.loc[groups[group_col] == c, col].to_numpy() for c in cats]
+        if not cats or sum(len(x) for x in data) == 0:
+            ax.text(0.5, 0.5, "No data to plot", ha="center", va="center", color=FG, transform=ax.transAxes)
+            ax.set_title(f"Box Plot: {col} by {group_col}")
+            return fig
+        # Matplotlib >= 3.9 removed the `labels` kwarg; set ticks manually so
+        # this works across all supported Matplotlib versions.
+        bp = ax.boxplot(data, patch_artist=True)
+        ax.set_xticks(range(1, len(cats) + 1))
+        ax.set_xticklabels([str(c)[:10] for c in cats])
         plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
     else:
-        bp = ax.boxplot(df[col].dropna(), patch_artist=True, labels=[col])
+        s = df[col].dropna()
+        if s.empty:
+            ax.text(0.5, 0.5, "No data to plot", ha="center", va="center", color=FG, transform=ax.transAxes)
+            ax.set_title(f"Box Plot: {col}")
+            return fig
+        bp = ax.boxplot(s, patch_artist=True)
+        ax.set_xticks([1])
+        ax.set_xticklabels([str(col)[:10]])
     for patch in bp["boxes"]:
         patch.set_facecolor(ACCENT)
         patch.set_alpha(0.6)
@@ -99,6 +118,11 @@ def plot_bar_counts(df, col, top_n=15):
 def plot_heatmap(df):
     numeric_df = df.select_dtypes(include=[np.number]).iloc[:, :20]
     fig, ax = dark_fig(figsize=(7, 6))
+    if numeric_df.shape[1] < 2:
+        ax.text(0.5, 0.5, "Need at least 2 numeric columns", ha="center", va="center",
+                color=FG, transform=ax.transAxes)
+        ax.set_title("Correlation Heatmap")
+        return fig
     corr = numeric_df.corr()
     annot = corr.shape[0] <= 12
     sns.heatmap(corr, ax=ax, cmap="coolwarm", center=0, annot=annot, fmt=".2f",
@@ -134,10 +158,17 @@ def plot_missing(df):
 # ---------------------------------------------------------------------------
 def plot_confusion_matrix(y_test, y_pred, class_names=None):
     fig, ax = dark_fig(figsize=(5.5, 5))
-    cm = confusion_matrix(y_test, y_pred)
-    labels = class_names if class_names else [str(i) for i in sorted(set(y_test))]
+    if class_names:
+        # Include the full class list so a class missing from y_test/y_pred
+        # doesn't shift or mislabel the matrix.
+        label_values = list(range(len(class_names)))
+        tick_labels = [str(c) for c in class_names]
+    else:
+        label_values = sorted(set(y_test) | set(y_pred))
+        tick_labels = [str(c) for c in label_values]
+    cm = confusion_matrix(y_test, y_pred, labels=label_values)
     sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", ax=ax,
-                xticklabels=labels, yticklabels=labels,
+                xticklabels=tick_labels, yticklabels=tick_labels,
                 annot_kws={"size": 9}, cbar=False, linewidths=0.5, linecolor=BG)
     plt.setp(ax.get_xticklabels(), color=FG, rotation=45, ha="right")
     plt.setp(ax.get_yticklabels(), color=FG, rotation=0)
@@ -149,7 +180,12 @@ def plot_confusion_matrix(y_test, y_pred, class_names=None):
 
 
 def plot_feature_importance(importances_df):
-    fig, ax = dark_fig(figsize=(6, max(3, 0.35 * len(importances_df))))
+    fig, ax = dark_fig(figsize=(6, max(3, 0.35 * len(importances_df) if importances_df is not None else 3)))
+    if importances_df is None or importances_df.empty:
+        ax.text(0.5, 0.5, "No feature importance data", ha="center", va="center",
+                color=FG, transform=ax.transAxes)
+        ax.set_title("Feature Importance")
+        return fig
     top = importances_df.head(20).iloc[::-1]
     ax.barh(top["Feature"], top["Importance"], color=ACCENT)
     ax.set_title("Feature Importance")
@@ -160,8 +196,14 @@ def plot_feature_importance(importances_df):
 
 def plot_actual_vs_predicted(y_test, y_pred):
     fig, ax = dark_fig()
+    y_test = np.asarray(y_test, dtype=float)
+    y_pred = np.asarray(y_pred, dtype=float)
+    if len(y_test) == 0 or len(y_pred) == 0:
+        ax.text(0.5, 0.5, "No data to plot", ha="center", va="center", color=FG, transform=ax.transAxes)
+        ax.set_title("Actual vs. Predicted")
+        return fig
     ax.scatter(y_test, y_pred, alpha=0.5, color=ACCENT, s=20)
-    lo, hi = min(min(y_test), min(y_pred)), max(max(y_test), max(y_pred))
+    lo, hi = min(float(np.min(y_test)), float(np.min(y_pred))), max(float(np.max(y_test)), float(np.max(y_pred)))
     ax.plot([lo, hi], [lo, hi], color="#F75F4F", linestyle="--", linewidth=1.5, label="Perfect fit")
     ax.set_xlabel("Actual")
     ax.set_ylabel("Predicted")
@@ -173,7 +215,11 @@ def plot_actual_vs_predicted(y_test, y_pred):
 
 def plot_residuals(y_test, y_pred):
     fig, ax = dark_fig()
-    residuals = np.array(y_test) - np.array(y_pred)
+    residuals = np.asarray(y_test, dtype=float) - np.asarray(y_pred, dtype=float)
+    if len(residuals) == 0:
+        ax.text(0.5, 0.5, "No data to plot", ha="center", va="center", color=FG, transform=ax.transAxes)
+        ax.set_title("Residual Plot")
+        return fig
     ax.scatter(y_pred, residuals, alpha=0.5, color=ACCENT, s=20)
     ax.axhline(0, color="#F75F4F", linestyle="--", linewidth=1.5)
     ax.set_xlabel("Predicted")
@@ -185,6 +231,12 @@ def plot_residuals(y_test, y_pred):
 
 def plot_roc(y_test, y_proba):
     fig, ax = dark_fig()
+    y_proba = np.asarray(y_proba)
+    if y_proba.ndim != 2 or y_proba.shape[1] != 2:
+        ax.text(0.5, 0.5, "ROC curve requires binary probabilities", ha="center", va="center",
+                color=FG, transform=ax.transAxes)
+        ax.set_title("ROC Curve")
+        return fig
     fpr, tpr, _ = roc_curve(y_test, y_proba[:, 1])
     roc_auc = auc(fpr, tpr)
     ax.plot(fpr, tpr, color=ACCENT, linewidth=2, label=f"ROC curve (AUC = {roc_auc:.3f})")
@@ -201,12 +253,16 @@ def plot_comparison(comparison_results, metric):
     fig, ax = dark_fig(figsize=(7, 4))
     names, values = [], []
     for r in comparison_results:
-        if "error" not in r and metric in r:
+        if "error" not in r and metric in r and pd.notna(r[metric]):
             names.append(r["Model"])
             values.append(r[metric])
-    ax.bar(names, values, color=ACCENT)
-    plt.setp(ax.get_xticklabels(), rotation=30, ha="right")
-    ax.set_title(f"Model Comparison — {metric}")
+    if not names:
+        ax.text(0.5, 0.5, "No results for this metric", ha="center", va="center",
+                color=FG, transform=ax.transAxes)
+    else:
+        ax.bar(names, values, color=ACCENT)
+        plt.setp(ax.get_xticklabels(), rotation=30, ha="right")
+    ax.set_title(f"Model comparison: {metric}")
     ax.set_ylabel(metric)
     fig.tight_layout()
     return fig

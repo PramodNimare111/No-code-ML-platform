@@ -7,13 +7,21 @@ import pandas as pd
 
 
 def predict_single(model, feature_cols, task, input_values: dict, label_classes=None):
+    feature_cols = list(feature_cols or [])
+    if not feature_cols:
+        raise ValueError("This model has no feature columns recorded. Train a model first.")
     row = {}
     for c in feature_cols:
-        v = input_values.get(c, 0)
+        v = input_values.get(c)
+        if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)):
+            row[c] = 0.0
+            continue
         try:
             row[c] = float(v)
-        except (TypeError, ValueError):
-            row[c] = 0.0
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid numeric value for feature '{c}': {v!r}") from exc
+    if not np.isfinite(list(row.values())).all():
+        raise ValueError("Input values must be finite numbers (no NaN or infinity).")
     X = pd.DataFrame([row])[feature_cols].values
 
     pred = model.predict(X)[0]
@@ -34,11 +42,26 @@ def predict_single(model, feature_cols, task, input_values: dict, label_classes=
 
 
 def predict_batch(model, feature_cols, task, batch_df: pd.DataFrame, target_col: str, label_classes=None):
+    feature_cols = list(feature_cols or [])
+    if not feature_cols:
+        raise ValueError("This model has no feature columns recorded. Train a model first.")
+    if batch_df is None or batch_df.empty:
+        raise ValueError("Uploaded file contains no rows.")
     missing = [c for c in feature_cols if c not in batch_df.columns]
     if missing:
         raise ValueError(f"Uploaded CSV is missing required feature columns: {', '.join(missing)}")
 
-    X = batch_df[feature_cols].apply(pd.to_numeric, errors="coerce").fillna(0).values
+    raw_batch = batch_df[feature_cols]
+    numeric_batch = raw_batch.apply(pd.to_numeric, errors="coerce")
+    invalid = numeric_batch.isna() & ~raw_batch.isna()
+    if invalid.any().any():
+        details = ", ".join(
+            f"{c}: {int(invalid[c].sum())}" for c in feature_cols if invalid[c].any()
+        )
+        raise ValueError(f"Batch file contains non-numeric feature values ({details}).")
+    X = numeric_batch.fillna(0).to_numpy(dtype=float)
+    if not np.isfinite(X).all():
+        raise ValueError("Batch file contains non-finite feature values (NaN/inf).")
     preds = model.predict(X)
 
     out = batch_df.copy()

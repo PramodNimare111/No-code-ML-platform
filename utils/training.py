@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split, StratifiedKFold, KFold, cross_val_score
 from sklearn.preprocessing import LabelEncoder
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression, LinearRegression, Ridge, Lasso
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor, GradientBoostingClassifier
@@ -46,11 +47,11 @@ REG = {
     "SVR": (SVR, {}),
 }
 
-# Hyper-parameter schema per model — drives the dynamically-rendered sliders
+# Hyper-parameter schema per model. This drives the sliders
 # in the Train page, exactly like the original GET /train/models response.
 PARAM_SCHEMA = {
     "Logistic Regression": {"C": {"type": "float", "min": 0.01, "max": 10.0, "default": 1.0, "step": 0.01,
-                                   "help": "Inverse regularization strength — smaller = stronger regularization"}},
+                                   "help": "Inverse regularization strength. Smaller values mean stronger regularization."}},
     "Decision Tree": {"max_depth": {"type": "int", "min": 1, "max": 30, "default": 5, "step": 1,
                                      "help": "Maximum tree depth (limits overfitting)"},
                        "min_samples_split": {"type": "int", "min": 2, "max": 20, "default": 2, "step": 1,
@@ -92,6 +93,78 @@ def get_registry(task: str):
     return CLF if task == "classification" else REG
 
 
+def _build_model(task: str, model_name: str, params: dict):
+    registry = get_registry(task)
+    if model_name not in registry:
+        raise ValueError(f"Unknown model '{model_name}' for task '{task}'.")
+    cls, defaults = registry[model_name]
+    model_params = {**defaults, **_coerce_params(model_name, params)}
+    if model_name == "SVM":
+        # SVC(probability=True) is deprecated in scikit-learn 1.9; use an
+        # explicitly calibrated SVC so probabilities/ROC keep working.
+        model_params.pop("probability", None)
+        base = SVC(**model_params)
+        return CalibratedClassifierCV(base, cv=2, ensemble=False)
+    return cls(**model_params)
+
+
+def _prepare_training_data(df, features, target, task):
+    """Validate inputs and return cleaned numeric X/y arrays + label classes."""
+    features = list(dict.fromkeys(features or []))
+    if not features:
+        raise ValueError("Select at least one feature column.")
+    if target in features:
+        raise ValueError("The target column cannot also be selected as a feature.")
+    missing = [c for c in features + [target] if c not in df.columns]
+    if missing:
+        raise ValueError(f"Column(s) not found in dataset: {', '.join(map(str, missing))}")
+
+    data = df[features + [target]].dropna()
+    if data.empty:
+        raise ValueError("No rows remain after dropping missing values in the selected features/target.")
+    if len(data) < 3:
+        raise ValueError("Not enough rows to train a model after dropping missing values (need at least 3).")
+
+    non_numeric = [
+        c for c in features
+        if not (pd.api.types.is_numeric_dtype(data[c]) or pd.api.types.is_bool_dtype(data[c]))
+    ]
+    if non_numeric:
+        raise ValueError(
+            "Feature column(s) must be numeric: " + ", ".join(map(str, non_numeric)) +
+            ". Encode categorical columns on the Clean page (Label encode or One-hot encode) first."
+        )
+
+    try:
+        X = data[features].astype(float).to_numpy()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Could not convert feature columns to numbers: {exc}") from exc
+    if not np.isfinite(X).all():
+        raise ValueError("Feature columns contain non-finite values (NaN/inf) that cannot be used for training.")
+
+    label_classes = None
+    if task == "classification":
+        raw = data[target].astype(str).to_numpy()
+        le = LabelEncoder()
+        y = le.fit_transform(raw)
+        label_classes = le.classes_.tolist()
+        counts = np.bincount(y)
+        if len(counts) < 2:
+            raise ValueError("Target must contain at least 2 distinct classes for classification.")
+        if counts.min() < 2:
+            raise ValueError("Each target class needs at least 2 rows for a stratified train/test split.")
+    elif task == "regression":
+        if not (pd.api.types.is_numeric_dtype(data[target]) or pd.api.types.is_bool_dtype(data[target])):
+            raise ValueError("Target column must be numeric for regression. Cast it to numeric on the Clean page.")
+        y = data[target].astype(float).to_numpy()
+        if not np.isfinite(y).all():
+            raise ValueError("Target column contains non-finite values (NaN/inf) that cannot be used for regression.")
+    else:
+        raise ValueError(f"Unknown task: {task}")
+
+    return data, features, X, y, label_classes
+
+
 # ---------------------------------------------------------------------------
 # Feature suggestion (ported from op == 'suggest')
 # ---------------------------------------------------------------------------
@@ -106,32 +179,36 @@ def suggest_features(df: pd.DataFrame, target: str, top_n: int = 10):
             if feature_numeric and target_numeric:
                 # numeric vs numeric: Pearson correlation
                 sub = df[[c, target]].dropna()
-                if len(sub) < 3:
+                if len(sub) < 3 or sub[c].nunique() < 2 or sub[target].nunique() < 2:
                     continue
-                score = abs(float(np.corrcoef(sub[c], sub[target])[0, 1]))
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    score = abs(float(np.corrcoef(sub[c], sub[target])[0, 1]))
 
             elif feature_numeric and not target_numeric:
                 # numeric feature vs categorical target: correlate the feature
                 # against the target's integer-encoded categories (a simple,
                 # fast proxy for "does this feature separate the classes?")
                 sub = df[[c, target]].dropna()
-                if len(sub) < 3 or sub[target].nunique() < 2:
+                if len(sub) < 3 or sub[target].nunique() < 2 or sub[c].nunique() < 2:
                     continue
                 target_codes = sub[target].astype("category").cat.codes
-                score = abs(float(np.corrcoef(sub[c], target_codes)[0, 1]))
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    score = abs(float(np.corrcoef(sub[c], target_codes)[0, 1]))
 
             elif not feature_numeric and target_numeric:
                 # categorical feature vs numeric target: ratio of between-group
                 # std to overall std (higher = groups have very different means)
                 sub = df[[c, target]].dropna()
+                if len(sub) < 3:
+                    continue
                 overall_std = sub[target].std()
-                if overall_std == 0 or len(sub) < 3:
+                if not np.isfinite(overall_std) or overall_std == 0:
                     continue
                 group_means = sub.groupby(c)[target].mean()
                 score = min(1.0, float(group_means.std() / overall_std)) if len(group_means) > 1 else 0.0
 
             else:
-                # categorical vs categorical: chi-square-based association (Cramér's-V-like)
+                # categorical vs categorical: chi-square-based association
                 sub = df[[c, target]].dropna()
                 if len(sub) < 3:
                     continue
@@ -141,6 +218,8 @@ def suggest_features(df: pd.DataFrame, target: str, top_n: int = 10):
                 k = min(ct.shape) - 1
                 score = min(1.0, float(np.sqrt(chi2 / (n * max(k, 1))))) if n > 0 else 0.0
 
+            if not np.isfinite(score):
+                continue
             scores.append((c, score))
         except Exception:
             continue
@@ -185,27 +264,20 @@ def _coerce_params(model_name: str, raw_params: dict) -> dict:
 
 
 def train_model(df, features, target, task, model_name, params, test_size=0.2, seed=RANDOM_STATE):
-    data = df[features + [target]].dropna()
-    X = data[features].values
-    y_raw = data[target].values
+    seed = int(seed)
+    data, features, X, y, label_classes = _prepare_training_data(df, features, target, task)
 
-    label_classes = None
-    if task == "classification":
-        le = LabelEncoder()
-        y = le.fit_transform(y_raw.astype(str))
-        label_classes = le.classes_.tolist()
-    else:
-        y = y_raw.astype(float)
+    try:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=seed,
+            stratify=y if task == "classification" else None,
+        )
+    except ValueError as exc:
+        raise ValueError(f"Could not split the data into train/test sets: {exc}") from exc
+    if len(X_train) == 0 or len(X_test) == 0:
+        raise ValueError("Train/test split produced an empty set. Adjust the test size or provide more rows.")
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=seed,
-        stratify=y if task == "classification" else None,
-    )
-
-    registry = get_registry(task)
-    cls, defaults = registry[model_name]
-    model_params = {**defaults, **_coerce_params(model_name, params)}
-    model = cls(**model_params)
+    model = _build_model(task, model_name, params)
     model.fit(X_train, y_train)
     y_pred = model.predict(X_test)
 
@@ -249,37 +321,50 @@ def compute_metrics(task, y_test, y_pred, y_proba=None):
 
 
 def extract_importances(model, feature_names):
+    feature_names = list(feature_names)
     if hasattr(model, "feature_importances_"):
-        vals = model.feature_importances_
+        vals = np.asarray(model.feature_importances_, dtype=float).ravel()
     elif hasattr(model, "coef_"):
-        coef = model.coef_
-        vals = np.abs(coef[0]) if coef.ndim > 1 else np.abs(coef)
+        coef = np.asarray(model.coef_, dtype=float)
+        if coef.ndim == 1:
+            vals = np.abs(coef)
+        elif coef.shape[0] == 1:
+            vals = np.abs(coef[0])
+        else:
+            # Multi-class linear models have one coefficient row per class;
+            # aggregate across classes instead of showing only class 0.
+            vals = np.abs(coef).mean(axis=0)
     else:
+        return None
+    if len(vals) != len(feature_names):
         return None
     return pd.DataFrame({"Feature": feature_names, "Importance": vals}).sort_values(
         "Importance", ascending=False).reset_index(drop=True)
 
 
 def cross_validate(df, features, target, task, model_name, params, k=5, seed=RANDOM_STATE):
-    data = df[features + [target]].dropna()
-    X = data[features].values
-    y_raw = data[target].values
+    seed = int(seed)
+    k = int(k)
+    data, features, X, y, label_classes = _prepare_training_data(df, features, target, task)
+    if k < 2:
+        raise ValueError("Number of folds (k) must be at least 2.")
+    if k > len(data):
+        raise ValueError(f"Number of folds (k={k}) cannot exceed the number of rows ({len(data)}).")
 
     if task == "classification":
-        le = LabelEncoder()
-        y = le.fit_transform(y_raw.astype(str))
+        min_class_count = int(np.bincount(y).min())
+        if k > min_class_count:
+            raise ValueError(
+                f"Stratified {k}-fold CV needs at least {k} rows in every class "
+                f"(smallest class has {min_class_count})."
+            )
         splitter = StratifiedKFold(n_splits=k, shuffle=True, random_state=seed)
         scoring = "accuracy"
     else:
-        y = y_raw.astype(float)
         splitter = KFold(n_splits=k, shuffle=True, random_state=seed)
         scoring = "r2"
 
-    registry = get_registry(task)
-    cls, defaults = registry[model_name]
-    model_params = {**defaults, **_coerce_params(model_name, params)}
-    model = cls(**model_params)
-
+    model = _build_model(task, model_name, params)
     scores = cross_val_score(model, X, y, cv=splitter, scoring=scoring, n_jobs=-1)
     return {
         "scores": scores.tolist(),
@@ -288,34 +373,31 @@ def cross_validate(df, features, target, task, model_name, params, k=5, seed=RAN
         "min": round(float(scores.min()), 4),
         "max": round(float(scores.max()), 4),
         "scoring": scoring,
+        "model": model_name,
+        "k": k,
     }
 
 
 def compare_models(df, features, target, task, model_names, params_map, test_size=0.2, seed=RANDOM_STATE):
+    seed = int(seed)
     results = []
-    data = df[features + [target]].dropna()
-    X = data[features].values
-    y_raw = data[target].values
+    data, features, X, y, label_classes = _prepare_training_data(df, features, target, task)
+    if not model_names:
+        raise ValueError("Select at least one model to compare.")
 
-    label_classes = None
-    if task == "classification":
-        le = LabelEncoder()
-        y = le.fit_transform(y_raw.astype(str))
-        label_classes = le.classes_.tolist()
-    else:
-        y = y_raw.astype(float)
+    try:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=seed,
+            stratify=y if task == "classification" else None,
+        )
+    except ValueError as exc:
+        raise ValueError(f"Could not split the data into train/test sets: {exc}") from exc
+    if len(X_train) == 0 or len(X_test) == 0:
+        raise ValueError("Train/test split produced an empty set. Adjust the test size or provide more rows.")
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=seed,
-        stratify=y if task == "classification" else None,
-    )
-
-    registry = get_registry(task)
     for name in model_names:
         try:
-            cls, defaults = registry[name]
-            model_params = {**defaults, **_coerce_params(name, params_map.get(name, {}))}
-            model = cls(**model_params)
+            model = _build_model(task, name, params_map.get(name, {}))
             model.fit(X_train, y_train)
             y_pred = model.predict(X_test)
             y_proba = model.predict_proba(X_test) if (task == "classification" and hasattr(model, "predict_proba")) else None
